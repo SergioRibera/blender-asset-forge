@@ -16,6 +16,7 @@ Keys (all optional) are read from the environment or, preferably, from
     SKETCHFAB_API_TOKEN    needed to download from Sketchfab (search works without)
     POLY_PIZZA_API_KEY     needed for Poly Pizza
     BLENDKIT_API_KEY       needed to download from BlendKit (search works without)
+    ITCH_API_KEY           your itch.io library (owned packs, e.g. Kenney)
     FORGE_CACHE            cache dir (default: $XDG_CACHE_HOME/blender-asset-forge)
     FORGE_ENV_FILE         alternative path for the key file
 """
@@ -504,6 +505,198 @@ def blendkit_fetch(asset_base_id: str, res: str, fmt: str | None) -> dict[str, A
 
 
 # --------------------------------------------------------------------------- #
+# itch.io (your owned library: purchases, claimed bundles, Kenney packs)
+# https://itch.io/docs/api/serverside + api.itch.io as used by the itch app
+# --------------------------------------------------------------------------- #
+ITCH_API = "https://api.itch.io"
+ITCH_MODEL_EXT = {".glb": 0, ".gltf": 1, ".blend": 2, ".fbx": 3, ".obj": 4, ".dae": 5, ".stl": 6}
+ITCH_LIBRARY_TTL = 24 * 3600
+ITCH_FORMAT_DIR = re.compile(r"^(models?|glb|gltf|fbx|obj|dae|blend|stl)( ?format)?$", re.I)
+ITCH_SKIP_UPLOAD = re.compile(r"\.(exe|msi|apk|dmg|app|x86_64|deb|rpm|appimage)$", re.I)
+
+
+def _itch_auth() -> dict[str, str]:
+    key = os.environ.get("ITCH_API_KEY")
+    if not key:
+        raise ForgeError("itch.io needs ITCH_API_KEY (itch.io -> Settings -> API keys -> Generate)")
+    return {"Authorization": f"Bearer {key}"}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _itch_library(refresh: bool = False) -> list[dict[str, Any]]:
+    """Every owned key with its game, cached for a day (a big library is many pages)."""
+    path = cache_root() / "itch" / "library.json"
+    if not refresh and path.is_file() and time.time() - path.stat().st_mtime < ITCH_LIBRARY_TTL:
+        return json.loads(path.read_text())
+    auth, keys, page = _itch_auth(), [], 1
+    while True:
+        data = http_json(f"{ITCH_API}/profile/owned-keys?page={page}", headers=auth)
+        batch = data.get("owned_keys") or []
+        for k in batch:
+            g = k.get("game") or {}
+            user = g.get("user") or {}
+            keys.append({"key_id": k.get("id"), "game_id": g.get("id") or k.get("game_id"),
+                         "title": g.get("title"), "author": user.get("display_name") or user.get("username"),
+                         "username": user.get("username"), "url": g.get("url"),
+                         "classification": g.get("classification"), "text": g.get("short_text"),
+                         "thumbnail": g.get("cover_url")})
+        if len(batch) < int(data.get("per_page") or 50):
+            break
+        page += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(keys, ensure_ascii=False))
+    log(f"itch: {len(keys)} owned items cached")
+    return keys
+
+
+def _itch_pack(game_id: str) -> dict[str, Any]:
+    pack = next((k for k in _itch_library() if str(k["game_id"]) == str(game_id)), None)
+    if not pack:
+        pack = next((k for k in _itch_library(refresh=True) if str(k["game_id"]) == str(game_id)), None)
+    if not pack:
+        raise ForgeError(f"itch: game {game_id} is not in your library (buy or claim it first)")
+    return pack
+
+
+def _itch_license(pack: dict[str, Any]) -> str:
+    return "CC0" if (pack.get("username") or "").lower() == "kenney" else "see pack page / bundled license file"
+
+
+def _itch_index(folder: Path) -> list[dict[str, Any]]:
+    """Model files of one extracted pack; one entry per model, best format wins."""
+    best: dict[str, tuple[int, Path]] = {}
+    for p in folder.rglob("*"):
+        rank = ITCH_MODEL_EXT.get(p.suffix.lower())
+        if rank is None or not p.is_file() or "__MACOSX" in p.parts:
+            continue
+        parents = [d for d in p.relative_to(folder).parent.parts if not ITCH_FORMAT_DIR.search(d)]
+        k = "/".join([*parents, p.stem.lower()])
+        if k not in best or rank < best[k][0]:
+            best[k] = (rank, p)
+    return [{"name": p.stem, "format": p.suffix.lower()[1:], "path": str(p.relative_to(folder))}
+            for _, p in sorted(best.values(), key=lambda t: str(t[1]))]
+
+
+def itch_search(query: str, kind: str, limit: int) -> list[dict[str, Any]]:
+    """Owned packs whose title matches, plus single models inside packs already fetched."""
+    root = cache_root() / "itch"
+    hits: list[tuple[int, dict[str, Any]]] = []
+    for pack in _itch_library():
+        s = score(query, pack["title"], pack["author"], pack["text"])
+        if s:
+            downloaded = (root / str(pack["game_id"]) / "index.json").is_file()
+            hits.append((s + 2, {"source": "itch", "kind": "pack", "id": str(pack["game_id"]),
+                                 "name": pack["title"], "author": pack["author"],
+                                 "license": _itch_license(pack), "downloaded": downloaded,
+                                 "thumbnail": pack["thumbnail"], "page": pack["url"]}))
+    for idx in root.glob("*/index.json"):
+        meta = json.loads(idx.read_text())
+        for m in meta["models"]:
+            s = score(query, m["name"], m["path"])
+            if s:
+                hits.append((s, {"source": "itch", "kind": "model", "id": f"{meta['game_id']}:{m['path']}",
+                                 "name": m["name"], "format": m["format"], "pack": meta["title"],
+                                 "license": meta["license"], "page": meta["url"]}))
+    hits.sort(key=lambda t: -t[0])
+    return [h for _, h in hits[:limit]]
+
+
+def _itch_download(upload: dict[str, Any], key_id: Any, dest: Path) -> Path:
+    """api.itch.io answers with a redirect to the CDN; follow it without the API key."""
+    name = Path(upload.get("filename") or "").name
+    if not name or name in (".", ".."):
+        name = f"upload-{upload['id']}"
+    target = (dest / name).resolve()
+    if not target.is_relative_to(dest.resolve()):
+        raise ForgeError(f"itch: unsafe upload filename {upload.get('filename')!r}")
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    url = f"{ITCH_API}/uploads/{upload['id']}/download?download_key_id={key_id}"
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(_request(url, headers=_itch_auth()), timeout=TIMEOUT) as r:
+            location = json.load(r).get("url")
+    except urllib.error.HTTPError as e:
+        if e.code not in (301, 302, 303, 307, 308):
+            raise ForgeError(f"itch: HTTP {e.code} on upload {upload['id']}: "
+                             f"{e.read().decode(errors='replace')[:300]}") from None
+        location = e.headers.get("Location")
+    if not location:
+        raise ForgeError(f"itch: no download url for upload {upload['id']}")
+    size = upload.get("size") or 0
+    log(f"itch: downloading {target.name} ({size / 1e6:.0f} MB)")
+    return download(location, target)
+
+
+def _extract_tree(archive: Path, dest: Path, depth: int = 0) -> None:
+    """Extract a zip and the zips inside it (Kenney bundles nest one pack per zip)."""
+    for f in safe_extract(archive, dest):
+        if f.suffix.lower() == ".zip" and depth < 2:
+            _extract_tree(f, f.with_suffix(""), depth + 1)
+            f.unlink()
+
+
+def itch_fetch(ident: str, res: str, fmt: str | None) -> dict[str, Any]:
+    """`<game_id>` downloads the pack (asks to pick when it has several uploads),
+    `<game_id>/<upload_id>` downloads one upload, `<game_id>:<path>` returns one model
+    from a pack already downloaded."""
+    root = cache_root() / "itch"
+    if ":" in ident:
+        game_id, rel = ident.split(":", 1)
+        folder = root / game_id
+        main = (folder / rel).resolve()
+        if not main.is_relative_to(folder.resolve()) or not main.is_file():
+            raise ForgeError(f"itch: {rel} not found in pack {game_id}; fetch the pack first")
+        credit = json.loads((folder / "credit.json").read_text())
+        return {"source": "itch", "id": ident, "type": "models", "folder": str(main.parent),
+                "main": str(main), "credit": credit}
+
+    game_id, _, upload_id = ident.partition("/")
+    pack = _itch_pack(game_id)
+    data = http_json(f"{ITCH_API}/games/{game_id}/uploads?download_key_id={pack['key_id']}",
+                     headers=_itch_auth())
+    uploads = [u for u in data.get("uploads") or []
+               if not ITCH_SKIP_UPLOAD.search(u.get("filename") or "")]
+    if upload_id:
+        uploads = [u for u in uploads if str(u.get("id")) == upload_id]
+    elif fmt:
+        uploads = [u for u in uploads if fmt.lower() in (u.get("filename") or "").lower()]
+    if not uploads:
+        raise ForgeError(f"itch: no asset uploads for {ident}")
+    if len(uploads) > 1:
+        listing = [{"id": f"{game_id}/{u['id']}", "file": u.get("filename"),
+                    "mb": round((u.get("size") or 0) / 1e6, 1)} for u in uploads]
+        raise ForgeError("itch: pack has several uploads, fetch one by id: "
+                         + json.dumps(listing, ensure_ascii=False))
+
+    folder = root / str(game_id)
+    up = uploads[0]
+    archive = _itch_download(up, pack["key_id"], folder / "_downloads")
+    if archive.suffix.lower() == ".zip":
+        _extract_tree(archive, folder / slug(archive.stem))
+    else:
+        shutil.copy2(archive, folder / archive.name)
+    models = _itch_index(folder)
+    licenses = [str(p.relative_to(folder)) for p in folder.rglob("*")
+                if p.is_file() and re.match(r"licen[cs]e", p.name, re.I) and "_downloads" not in p.parts]
+    credit = {"source": "itch", "id": str(game_id), "name": pack["title"], "license": _itch_license(pack),
+              "authors": pack["author"], "url": pack["url"], "license_files": licenses[:5],
+              "note": "bought or claimed on itch.io: use in your projects, do not redistribute the pack"}
+    write_credit(folder, credit)
+    (folder / "index.json").write_text(json.dumps(
+        {"game_id": str(game_id), "title": pack["title"], "url": pack["url"],
+         "license": credit["license"], "models": models}, ensure_ascii=False))
+    return {"source": "itch", "id": str(game_id), "type": "pack", "folder": str(folder),
+            "archive": str(archive), "models": len(models),
+            "sample": [m["path"] for m in models[:15]], "credit": credit,
+            "next": f"forge.py search itch '<word>' finds single models; fetch itch {game_id}:<path>"}
+
+
+# --------------------------------------------------------------------------- #
 # Minimal Gradio queue client for Hugging Face Spaces (ZeroGPU, free)
 # --------------------------------------------------------------------------- #
 class Space:
@@ -684,9 +877,11 @@ def generate(mode: str, value: str, seed: int, backend: str | None) -> dict[str,
 # CLI
 # --------------------------------------------------------------------------- #
 SEARCH = {"polyhaven": polyhaven_search, "ambientcg": ambientcg_search,
-          "sketchfab": sketchfab_search, "polypizza": polypizza_search, "blendkit": blendkit_search}
+          "sketchfab": sketchfab_search, "polypizza": polypizza_search, "blendkit": blendkit_search,
+          "itch": itch_search}
 FETCH = {"polyhaven": polyhaven_fetch, "ambientcg": ambientcg_fetch,
-         "sketchfab": sketchfab_fetch, "polypizza": polypizza_fetch, "blendkit": blendkit_fetch}
+         "sketchfab": sketchfab_fetch, "polypizza": polypizza_fetch, "blendkit": blendkit_fetch,
+         "itch": itch_fetch}
 
 
 def credits() -> dict[str, Any]:
@@ -711,7 +906,8 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("source", choices=sorted(FETCH))
     f.add_argument("id")
     f.add_argument("--res", default="1k", help="1k | 2k | 4k (Poly Haven / ambientCG)")
-    f.add_argument("--format", help="gltf | blend | fbx (Poly Haven models); jpg | png textures")
+    f.add_argument("--format", help="gltf | blend | fbx (Poly Haven models); jpg | png textures; "
+                   "itch: substring of the upload filename")
 
     g = sub.add_parser("generate", help="AI-generate a GLB for free on Hugging Face ZeroGPU")
     g.add_argument("mode", choices=["text", "image"])
@@ -725,7 +921,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     load_env_file()
     if a.cmd == "doctor":
-        keys = ("HF_TOKEN", "SKETCHFAB_API_TOKEN", "POLY_PIZZA_API_KEY", "BLENDKIT_API_KEY")
+        keys = ("HF_TOKEN", "SKETCHFAB_API_TOKEN", "POLY_PIZZA_API_KEY", "BLENDKIT_API_KEY", "ITCH_API_KEY")
         print(json.dumps({"config_file": str(config_file()), "config_exists": config_file().is_file(),
                           "cache": str(cache_root()),
                           "keys": {k: bool(os.environ.get(k)) for k in keys}}, indent=2))
@@ -734,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "search":
             if a.source == "all":
                 out: dict[str, Any] = {}
-                for name in ("polyhaven", "ambientcg", "blendkit", "sketchfab", "polypizza"):
+                for name in ("polyhaven", "ambientcg", "blendkit", "sketchfab", "polypizza", "itch"):
                     try:
                         if name == "sketchfab":
                             out[name] = sketchfab_search(a.query, a.type, a.limit, a.license)
