@@ -64,8 +64,67 @@ def _world_bbox(objects) -> tuple[Vector, Vector]:
     return lo, hi
 
 
+def _world_matrix(ob) -> "Matrix":
+    """World matrix computed from the parent chain, valid without a depsgraph update."""
+    m = ob.matrix_basis.copy()
+    while ob.parent is not None:
+        m = ob.parent.matrix_basis @ ob.matrix_parent_inverse @ m
+        ob = ob.parent
+    return m
+
+
+def world_bounds(root) -> tuple[Vector, Vector]:
+    """Bounds of a root and all its mesh descendants, no view_layer.update() needed."""
+    obs = [root, *root.children_recursive]
+    lo = Vector((float("inf"),) * 3)
+    hi = Vector((float("-inf"),) * 3)
+    for ob in obs:
+        if ob.type != "MESH":
+            continue
+        mw = _world_matrix(ob)
+        for c in ob.bound_box:
+            w = mw @ Vector(c)
+            lo = Vector(map(min, lo, w))
+            hi = Vector(map(max, hi, w))
+    return lo, hi
+
+
+def duplicate(root, collection=None):
+    """Linked duplicate of a whole hierarchy (meshes shared, no new data).
+    Imported models are often root -> RootNode -> mesh; copying only the
+    first level leaves an empty with no geometry."""
+    col = collection or root.users_collection[0]
+    mapping = {}
+    for ob in [root, *root.children_recursive]:
+        nb = ob.copy()
+        col.objects.link(nb)
+        mapping[ob] = nb
+    for ob, nb in mapping.items():
+        if ob.parent in mapping:
+            nb.parent = mapping[ob.parent]
+            nb.matrix_parent_inverse = ob.matrix_parent_inverse.copy()
+    return mapping[root]
+
+
+def place(name: str, xy, z: float = 0.0, rot_deg=(0.0, 0.0, 0.0), scale=None) -> dict:
+    """Rotate/scale a root, then centre it on `xy` with its lowest point at `z`.
+    Pure matrix math: safe to call many times in one stage."""
+    from mathutils import Euler
+    ob = bpy.data.objects[name]
+    ob.rotation_euler = Euler([r * 3.14159265 / 180 for r in rot_deg])
+    if scale is not None:  # None keeps the current scale (imports are often pre-scaled)
+        ob.scale = (scale,) * 3 if isinstance(scale, (int, float)) else scale
+    lo, hi = world_bounds(ob)
+    if lo.x == float("inf"):
+        raise ValueError(f"{name} has no mesh in its hierarchy; duplicate it with duplicate()")
+    c = (lo + hi) / 2
+    ob.location += Vector((xy[0] - c.x, xy[1] - c.y, z - lo.z))
+    lo, hi = world_bounds(ob)
+    return {"object": ob.name, "min": [round(v, 3) for v in lo], "max": [round(v, 3) for v in hi]}
+
+
 def _credit(path: Path) -> dict | None:
-    for folder in (path.parent, *path.parents[:2]):
+    for folder in path.parents[:8]:  # itch packs keep credit.json at the pack root
         f = folder / "credit.json"
         if f.is_file():
             return json.loads(f.read_text())
@@ -91,6 +150,16 @@ def import_model(path: str, name: str | None = None, collection: str = "Assets",
     else:
         return {"error": f"unsupported format {ext}"}
     new = [ob for ob in bpy.data.objects if ob not in before]
+    # The glTF importer adds an Icosphere as bone display shape; it renders as a
+    # white ball and inflates the bounds used for height/floor placement.
+    shapes = {pb.custom_shape for ob in new if ob.type == "ARMATURE"
+              for pb in ob.pose.bones if pb.custom_shape in new}
+    for pb in (pb for a in new if a.type == "ARMATURE" for pb in a.pose.bones):
+        if pb.custom_shape in shapes:
+            pb.custom_shape = None
+    new = [ob for ob in new if ob not in shapes]
+    for ob in shapes:
+        bpy.data.objects.remove(ob)
     if not new:
         return {"error": "importer created no objects"}
 
