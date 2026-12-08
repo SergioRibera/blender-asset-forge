@@ -27,7 +27,7 @@ and without paid services.
 | | Official Blender MCP | + blender-asset-forge |
 |---|---|---|
 | Model, light, render with `bpy` | ✅ | ✅ |
-| Search and import free assets | — | ✅ Poly Haven, ambientCG, Sketchfab, Poly Pizza |
+| Search and import free assets | — | ✅ Poly Haven, ambientCG, BlendKit, Sketchfab, Poly Pizza, your itch.io library |
 | Generate a model from text or an image | — | ✅ FLUX + TRELLIS on free Hugging Face ZeroGPU |
 | License and attribution tracking | — | ✅ `credit.json` per asset |
 
@@ -36,7 +36,7 @@ and without paid services.
 ```mermaid
 flowchart LR
     A[Agent] -->|Bash| F[forge.py<br/>search · fetch · generate]
-    F -->|HTTP| S[(Poly Haven · ambientCG<br/>Sketchfab · Poly Pizza)]
+    F -->|HTTP| S[(Poly Haven · ambientCG<br/>Sketchfab · Poly Pizza<br/>BlendKit · itch.io)]
     F -->|Gradio queue| H[(HF Spaces<br/>FLUX → TRELLIS)]
     F --> C[~/.cache/blender-asset-forge<br/>files + credit.json]
     A -->|Blender MCP<br/>execute_blender_code| B[blender_io.py<br/>import · HDRI · PBR]
@@ -47,6 +47,9 @@ flowchart LR
   Standard library only; every command prints one JSON document.
 - **`scripts/blender_io.py`**: runs inside Blender. Imports a model grouped under one empty,
   scaled to a height and resting on the floor; builds HDRI worlds and PBR materials.
+- **`scripts/scene_check.py`**: runs inside Blender before the final render. Flags floating,
+  buried or water-borne props, duplicates, hulls cut by water, docks that miss the shore, and
+  reads a preview render for focal placement, contrast and blown highlights.
 - **`SKILL.md`**: the workflow the agent follows, which source to pick, licensing rules,
   failure guide.
 
@@ -71,6 +74,8 @@ cat > ~/.config/blender-asset-forge/env <<'EOF'
 HF_TOKEN=hf_...
 SKETCHFAB_API_TOKEN=...
 POLY_PIZZA_API_KEY=...
+BLENDKIT_API_KEY=...
+ITCH_API_KEY=...
 EOF
 chmod 600 ~/.config/blender-asset-forge/env
 python3 scripts/forge.py doctor     # shows which keys are set, never their values
@@ -81,6 +86,8 @@ python3 scripts/forge.py doctor     # shows which keys are set, never their valu
 | `HF_TOKEN` | huggingface.co → Settings → Tokens (read) | More daily ZeroGPU time for AI generation |
 | `SKETCHFAB_API_TOKEN` | sketchfab.com → Settings → Password & API | Downloads (characters, animals, animated models) |
 | `POLY_PIZZA_API_KEY` | poly.pizza → API | Low-poly game-style models |
+| `BLENDKIT_API_KEY` | blendkit.com → profile → API key | BlendKit downloads |
+| `ITCH_API_KEY` | itch.io → Settings → API keys | Packs you bought or claimed (Kenney, KayKit, …) |
 
 Environment variables still work and take precedence. `FORGE_ENV_FILE` points to another file;
 `FORGE_CACHE` moves the cache.
@@ -93,10 +100,12 @@ python3 scripts/forge.py search polyhaven "fir tree" --type models
 python3 scripts/forge.py search ambientcg "wood floor" --type materials
 python3 scripts/forge.py search sketchfab "deer" --license cc0
 python3 scripts/forge.py search all "rock"
+python3 scripts/forge.py search itch "dungeon"          # packs in your itch.io library
 
 # download into the cache (glTF falls back to .blend/.fbx when needed)
 python3 scripts/forge.py fetch polyhaven vintage_microscope --res 2k
 python3 scripts/forge.py fetch ambientcg Bark016 --res 1k
+python3 scripts/forge.py fetch itch 123456              # download + index a pack you own
 
 # generate a GLB for free
 python3 scripts/forge.py generate text "a scarlet macaw parrot, cartoon style" --seed 7
@@ -124,21 +133,33 @@ assign_material("Log", mat["material"])
 | [ambientCG](https://ambientcg.com) | PBR materials, HDRIs | CC0 | none |
 | [Sketchfab](https://sketchfab.com) | Characters, animals, animated models | per model (CC0, CC-BY, …) | download only |
 | [Poly Pizza](https://poly.pizza) | Low-poly models | CC0 / CC-BY | yes |
+| [BlendKit](https://www.blendkit.com) | Blender-native materials, models, HDRIs (free tier) | Royalty Free / CC0 | download only |
+| [itch.io](https://itch.io) | Your library: game asset packs you bought or claimed | per pack (Kenney: CC0) | yes |
 | [FLUX.1-schnell](https://huggingface.co/spaces/black-forest-labs/FLUX.1-schnell) → [TRELLIS.2](https://huggingface.co/spaces/microsoft/TRELLIS.2) / [TRELLIS](https://huggingface.co/spaces/trellis-community/TRELLIS) | Text/image → GLB | Apache-2.0 / MIT models; check Space terms | optional |
 
 Every download writes a `credit.json` next to the files. CC-BY assets carry a ready-to-paste
 `attribution` string.
 
-## What it has been used for
+## Gallery
 
-Built and tested by building real scenes with an agent in Blender 5.3:
+Every scene below was built by an agent through the Blender MCP server with this skill, in small
+staged calls, then rendered headless. Assets come from the sources above; nothing was modelled
+by hand.
 
-- **Naturalist's study at dusk**: 11 CC0 assets (desk, microscope, oil lamp, books, plant,
-  floor and plaster materials, sunset HDRI) in a procedurally built room, Cycles, depth of field,
-  volumetric dust.
-- **Conifer forest river**: ~75k scattered instances (fir trees, saplings, ferns, grass,
-  ground cover, river stones) over a procedural valley terrain, moss rocks in 4K, refracting
-  water, low mist, Cycles on a 12 GB GPU.
+| | |
+|---|---|
+| ![Conifer forest river](docs/gallery/river.jpg) | ![Baroque study at dusk](docs/gallery/estudio.jpg) |
+| **Conifer forest river**: ~75k scattered Poly Haven instances (firs, ferns, grass, stones) on a procedural valley, refracting water, low mist. Cycles, 512 spp. | **Baroque study at dusk**: Poly Haven furniture, books and props, filled bookcases, oil lamp, smoke from a cigar, volumetric dust. Cycles, 512 spp. |
+| ![Baroque study at midnight](docs/gallery/estudio_noche.jpg) | ![Rally drift at sunset](docs/gallery/rally.jpg) |
+| **Same study at midnight**: lamp-key lighting with a cold moon fill, AgX High Contrast. | **Rally drift at sunset**: Sketchfab car with counter-steer, wheel spin and motion blur, tyre tracks, 3D gravel scatter, dust, HDRI sun aligned to the lamp. |
+| ![Isometric island diorama](docs/gallery/diorama.jpg) | ![Fantasy dungeon](docs/gallery/mazmorra.jpg) |
+| **Isometric island diorama (game-ready)**: Quaternius CC0 from Poly Pizza plus an AI-generated lighthouse (FLUX → TRELLIS). EEVEE; ships as a 16 MB GLB. | **Fantasy dungeon (game-ready)**: Kenney CC0 kits from the user's itch.io library on a 4 m grid, three animated characters. EEVEE; ships as a 2.5 MB GLB with 32 animations per character and lights. |
+
+The two game scenes pass `scene_check.py` (nothing floating, nothing on the water, docks reach
+land, focal subject readable).
+
+Credits: "Skoda Fabia R5 Rally Car" by SenturyUK (Sketchfab, CC-BY 4.0). Everything else is CC0:
+Poly Haven, ambientCG, Quaternius, Kenney.
 
 ## Notes and limits
 
