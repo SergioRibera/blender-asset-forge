@@ -15,6 +15,7 @@ Keys (all optional) are read from the environment or, preferably, from
     HF_TOKEN               Hugging Face token, raises the free ZeroGPU quota
     SKETCHFAB_API_TOKEN    needed to download from Sketchfab (search works without)
     POLY_PIZZA_API_KEY     needed for Poly Pizza
+    BLENDKIT_API_KEY       needed to download from BlendKit (search works without)
     FORGE_CACHE            cache dir (default: $XDG_CACHE_HOME/blender-asset-forge)
     FORGE_ENV_FILE         alternative path for the key file
 """
@@ -256,6 +257,11 @@ def polyhaven_fetch(aid: str, res: str, fmt: str | None) -> dict[str, Any]:
     else:  # textures: individual maps
         want = {"Diffuse": "color", "nor_gl": "normal", "Rough": "roughness", "Metal": "metallic",
                 "AO": "ao", "Displacement": "displacement", "arm": "arm"}
+        # some textures ship colour variants (col_1, col_2, ...) instead of Diffuse
+        variants = sorted(k for k in files if k.lower().startswith("col"))
+        if "Diffuse" not in files and variants:
+            want = {variants[0]: "color", **{k: v for k, v in want.items() if k != "Diffuse"}}
+            result["color_variants"] = variants
         maps: dict[str, str] = {}
         for key, role in want.items():
             if key not in files:
@@ -429,6 +435,72 @@ def polypizza_fetch(mid: str, res: str, fmt: str | None) -> dict[str, Any]:
     write_credit(folder, credit)
     return {"source": "polypizza", "id": mid, "type": "models", "folder": str(folder),
             "main": str(main), "animated": m["animated"], "credit": credit}
+
+
+# --------------------------------------------------------------------------- #
+# BlendKit (search free; download needs a free account API key)
+# --------------------------------------------------------------------------- #
+BK_API = "https://www.blendkit.com/api/v1"
+BK_TYPES = {"models": "model", "model": "model", "materials": "material", "material": "material",
+            "textures": "material", "hdris": "hdr", "hdri": "hdr", "scenes": "scene", "brushes": "brush"}
+
+
+def blendkit_search(query: str, kind: str, limit: int, include_paid: bool = False) -> list[dict[str, Any]]:
+    t = BK_TYPES.get(kind)
+    if not t:
+        raise ForgeError(f"blendkit types: {sorted(set(BK_TYPES))} (got {kind!r})")
+    q = f"{query} asset_type:{t}" + ("" if include_paid else " is_free:true")
+    data = http_json(f"{BK_API}/search/?{urllib.parse.urlencode({'query': q, 'page_size': min(limit, 40)})}")
+    out = []
+    for r in data.get("results", []):
+        author = r.get("author") or {}
+        out.append({
+            "source": "blendkit", "id": r.get("assetBaseId") or r.get("id"), "name": r.get("displayName") or r.get("name"),
+            "type": r.get("assetType"), "free": r.get("isFree"), "license": r.get("license"),
+            "validated": r.get("verificationStatus") == "validated",
+            "rating": r.get("ratingsAverage", {}).get("quality") if isinstance(r.get("ratingsAverage"), dict) else r.get("ratingsAverage"),
+            "author": author.get("fullName") if isinstance(author, dict) else author,
+            "files": [f.get("fileType") for f in r.get("files", [])],
+            "thumbnail": r.get("thumbnailMiddleUrl"), "page": f"https://www.blendkit.com/asset-gallery-detail/{r.get('id')}/",
+        })
+    out.sort(key=lambda x: (not x["validated"],), reverse=False)
+    return out[:limit]
+
+
+def blendkit_fetch(asset_base_id: str, res: str, fmt: str | None) -> dict[str, Any]:
+    key = os.environ.get("BLENDKIT_API_KEY")
+    if not key:
+        raise ForgeError("BlendKit download needs BLENDKIT_API_KEY (free: blendkit.com -> profile -> API key)")
+    auth = {"Authorization": f"Bearer {key}"}
+    data = http_json(f"{BK_API}/search/?{urllib.parse.urlencode({'query': f'asset_base_id:{asset_base_id}'})}", headers=auth)
+    results = data.get("results") or []
+    if not results:
+        raise ForgeError(f"blendkit: no asset {asset_base_id}")
+    r = results[0]
+    files = {f.get("fileType"): f for f in r.get("files", [])}
+    want = [f"resolution_{res.upper()}", "blend"] if res else ["blend"]
+    f = next((files[k] for k in want if k in files), None)
+    if not f or not f.get("downloadUrl"):
+        raise ForgeError(f"blendkit: no downloadable file for {asset_base_id}; have {sorted(files)}")
+    link = http_json(f"{f['downloadUrl']}?{urllib.parse.urlencode({'scene_uuid': str(uuid.uuid4())})}", headers=auth)
+    url = link.get("filePath")
+    if not url:
+        raise ForgeError(f"blendkit: download refused ({link}); paid assets need a Full plan")
+    folder = cache_root() / "blendkit" / f"{asset_base_id}_{f.get('fileType')}"
+    name = Path(urllib.parse.urlparse(url).path).name or f"{slug(r.get('name', asset_base_id))}.blend"
+    main = download(url, folder / name)
+    if main.suffix.lower() == ".zip":
+        files_out = safe_extract(main, folder)
+        main = next((p for p in files_out if p.suffix == ".blend"), main)
+    author = r.get("author") or {}
+    credit = {"source": "blendkit", "id": asset_base_id, "name": r.get("displayName") or r.get("name"),
+              "type": r.get("assetType"), "license": r.get("license"),
+              "authors": author.get("fullName") if isinstance(author, dict) else author,
+              "url": f"https://www.blendkit.com/asset-gallery-detail/{r.get('id')}/",
+              "note": "BlendKit Royalty Free: use in any project, do not redistribute the asset file"}
+    write_credit(folder, credit)
+    return {"source": "blendkit", "id": asset_base_id, "type": r.get("assetType"), "folder": str(folder),
+            "main": str(main), "credit": credit}
 
 
 # --------------------------------------------------------------------------- #
@@ -612,9 +684,9 @@ def generate(mode: str, value: str, seed: int, backend: str | None) -> dict[str,
 # CLI
 # --------------------------------------------------------------------------- #
 SEARCH = {"polyhaven": polyhaven_search, "ambientcg": ambientcg_search,
-          "sketchfab": sketchfab_search, "polypizza": polypizza_search}
+          "sketchfab": sketchfab_search, "polypizza": polypizza_search, "blendkit": blendkit_search}
 FETCH = {"polyhaven": polyhaven_fetch, "ambientcg": ambientcg_fetch,
-         "sketchfab": sketchfab_fetch, "polypizza": polypizza_fetch}
+         "sketchfab": sketchfab_fetch, "polypizza": polypizza_fetch, "blendkit": blendkit_fetch}
 
 
 def credits() -> dict[str, Any]:
@@ -653,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     load_env_file()
     if a.cmd == "doctor":
-        keys = ("HF_TOKEN", "SKETCHFAB_API_TOKEN", "POLY_PIZZA_API_KEY")
+        keys = ("HF_TOKEN", "SKETCHFAB_API_TOKEN", "POLY_PIZZA_API_KEY", "BLENDKIT_API_KEY")
         print(json.dumps({"config_file": str(config_file()), "config_exists": config_file().is_file(),
                           "cache": str(cache_root()),
                           "keys": {k: bool(os.environ.get(k)) for k in keys}}, indent=2))
@@ -662,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "search":
             if a.source == "all":
                 out: dict[str, Any] = {}
-                for name in ("polyhaven", "ambientcg", "sketchfab", "polypizza"):
+                for name in ("polyhaven", "ambientcg", "blendkit", "sketchfab", "polypizza"):
                     try:
                         if name == "sketchfab":
                             out[name] = sketchfab_search(a.query, a.type, a.limit, a.license)
