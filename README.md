@@ -98,11 +98,13 @@ Environment variables still work and take precedence. `FORGE_ENV_FILE` points to
 # search
 python3 scripts/forge.py search polyhaven "fir tree" --type models
 python3 scripts/forge.py search ambientcg "wood floor" --type materials
+python3 scripts/forge.py search horrd "rocker switch" --limit 3
 python3 scripts/forge.py search sketchfab "deer" --license cc0
 python3 scripts/forge.py search all "rock"
 python3 scripts/forge.py search itch "dungeon"          # packs in your itch.io library
 
 # download into the cache (glTF falls back to .blend/.fbx when needed)
+python3 scripts/forge.py fetch horrd universal-home-221-collection2-cc0
 python3 scripts/forge.py fetch polyhaven vintage_microscope --res 2k
 python3 scripts/forge.py fetch ambientcg Bark016 --res 1k
 python3 scripts/forge.py fetch itch 123456              # download + index a pack you own
@@ -131,11 +133,14 @@ assign_material("Log", mat["material"])
 |---|---|---|---|
 | [Poly Haven](https://polyhaven.com) | ~500 realistic models, HDRIs, textures | CC0 | none |
 | [ambientCG](https://ambientcg.com) | PBR materials, HDRIs | CC0 | none |
+| [Horrd](https://horrd.com/models/) | AI-assisted props and furniture, GLB only | CC0 | none |
 | [Sketchfab](https://sketchfab.com) | Characters, animals, animated models | per model (CC0, CC-BY, …) | download only |
 | [Poly Pizza](https://poly.pizza) | Low-poly models | CC0 / CC-BY | yes |
 | [BlendKit](https://www.blendkit.com) | Blender-native materials, models, HDRIs (free tier) | Royalty Free / CC0 | download only |
 | [itch.io](https://itch.io) | Your library: game asset packs you bought or claimed | per pack (Kenney: CC0) | yes |
 | [FLUX.1-schnell](https://huggingface.co/spaces/black-forest-labs/FLUX.1-schnell) → [TRELLIS.2](https://huggingface.co/spaces/microsoft/TRELLIS.2) / [TRELLIS](https://huggingface.co/spaces/trellis-community/TRELLIS) | Text/image → GLB | Apache-2.0 / MIT models; check Space terms | optional |
+
+Select `horrd` explicitly. It is excluded from `search all`. Metadata is free to browse. Check the [daily download allowance](https://horrd.com/v1/quota) before a batch. Forge checks the file size and SHA-256 on both fresh and cached GLBs.
 
 Every download writes a `credit.json` next to the files. CC-BY assets carry a ready-to-paste
 `attribution` string.
