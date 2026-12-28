@@ -33,6 +33,7 @@ Never ask the user to paste a token into the chat; tell them to put it in that f
 | Realistic props, furniture, plants, rocks | `polyhaven` | `--type models` | none, CC0 |
 | Sky / lighting (HDRI) | `polyhaven` (best), `ambientcg` | `--type hdris` | none, CC0 |
 | Tileable PBR material (wood, ground, metal) | `ambientcg`, `polyhaven` | `--type materials` / `textures` | none, CC0 |
+| AI-assisted CC0 props and furniture | `horrd` (explicit only, outside `search all`) | models, GLB | none, daily download limit |
 | Characters, animals, stylized or animated models | `sketchfab` (`--license cc0` or `by`) | models | search: none, download: `SKETCHFAB_API_TOKEN` |
 | Low-poly game-style props | `polypizza` | models | `POLY_PIZZA_API_KEY` |
 | Blender-native procedural materials, vehicles, furniture, props Poly Haven lacks | `blendkit` (free only by default) | `--type materials` / `models` / `hdris` | search: none, download: `BLENDKIT_API_KEY` |
@@ -46,6 +47,7 @@ Sketchfab first; generate only when search fails or the user wants a unique desi
 
 ```bash
 python3 <skill>/scripts/forge.py search polyhaven "tree" --type models --limit 5
+python3 <skill>/scripts/forge.py search horrd "rocker switch" --limit 3
 python3 <skill>/scripts/forge.py search sketchfab "parrot" --license cc0 --limit 8
 python3 <skill>/scripts/forge.py search all "rock" --limit 3          # every source at once
 ```
@@ -60,6 +62,7 @@ Watch `faces`: >500k faces is heavy for a viewport scene; say so.
 python3 <skill>/scripts/forge.py fetch polyhaven tree_small_02 --res 1k        # glTF + textures
 python3 <skill>/scripts/forge.py fetch polyhaven kloofendal_48d_partly_cloudy_puresky --res 2k
 python3 <skill>/scripts/forge.py fetch ambientcg Bark016 --res 1k              # -> "maps": {...}
+python3 <skill>/scripts/forge.py fetch horrd universal-home-221-collection2-cc0
 python3 <skill>/scripts/forge.py fetch sketchfab <uid>
 ```
 

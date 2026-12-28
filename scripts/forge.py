@@ -24,6 +24,7 @@ Keys (all optional) are read from the environment or, preferably, from
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -340,6 +341,65 @@ def ambientcg_fetch(aid: str, res: str, fmt: str | None) -> dict[str, Any]:
     write_credit(folder, credit)
     result["credit"] = credit
     return result
+
+
+# --------------------------------------------------------------------------- #
+# Horrd (opt-in, first-party CC0 GLBs only)
+# --------------------------------------------------------------------------- #
+HORRD = "https://horrd.com"
+
+
+def _horrd_model(row: dict[str, Any]) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+        return False
+    uid = row.get("id")
+    return (isinstance(uid, str) and bool(re.fullmatch(r"[a-z0-9_-]{1,63}", uid))
+            and row.get("provider") == "horrd" and row.get("kind") == "Model"
+            and row.get("license") == "CC0-1.0" and row.get("page") == f"{HORRD}/asset/{uid}"
+            and isinstance(row.get("files"), (list, dict)) and "GLB" in row["files"])
+
+
+def horrd_search(query: str, kind: str, limit: int) -> list[dict[str, Any]]:
+    if kind not in ("model", "models") or limit < 1:
+        return []
+    params = urllib.parse.urlencode({"provider": "horrd", "kind": "Model", "q": query,
+                                     "limit": min(limit, 50)})
+    data = http_json(f"{HORRD}/v1/assets?{params}")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ForgeError("Invalid Horrd search response")
+    return [{"source": "horrd", "id": m["id"], "name": m["title"], "license": m["license"],
+             "thumbnail": m.get("preview"), "page": m["page"]}
+            for m in data["items"][:limit] if _horrd_model(m)]
+
+
+def horrd_fetch(uid: str, res: str, fmt: str | None) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9_-]{1,63}", uid) or fmt not in (None, "glb"):
+        raise ForgeError("Horrd requires a model ID and supports GLB only")
+    meta = http_json(f"{HORRD}/v1/assets/{uid}")
+    if not _horrd_model(meta) or meta["id"] != uid or not isinstance(meta["files"], dict):
+        raise ForgeError("Expected a first-party Horrd CC0 model")
+    file = meta["files"]["GLB"]
+    url = f"{HORRD}/assets/files/{uid}-model.glb"
+    if (not isinstance(file, dict) or file.get("url") != url
+            or not isinstance(file.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", file["sha256"])
+            or not isinstance(file.get("bytes"), int) or file["bytes"] <= 0):
+        raise ForgeError("Invalid Horrd file metadata")
+    folder = cache_root() / "horrd" / uid
+    # A new revision gets its own file. Verify cached bytes before every import.
+    main = download(url, folder / (file["sha256"] + ".glb"))
+    digest = hashlib.sha256()
+    with main.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    if main.stat().st_size != file["bytes"] or digest.hexdigest() != file["sha256"]:
+        main.unlink(missing_ok=True)
+        raise ForgeError("Horrd GLB size or SHA-256 mismatch")
+    credit = {"source": "horrd", "id": uid, "name": meta["title"], "authors": meta.get("author"),
+              "url": meta["page"], "license": meta["license"], "sha256": file["sha256"],
+              "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"}
+    write_credit(folder, credit)
+    return {"source": "horrd", "id": uid, "type": "models", "folder": str(folder),
+            "main": str(main), "credit": credit}
 
 
 # --------------------------------------------------------------------------- #
@@ -878,10 +938,10 @@ def generate(mode: str, value: str, seed: int, backend: str | None) -> dict[str,
 # --------------------------------------------------------------------------- #
 SEARCH = {"polyhaven": polyhaven_search, "ambientcg": ambientcg_search,
           "sketchfab": sketchfab_search, "polypizza": polypizza_search, "blendkit": blendkit_search,
-          "itch": itch_search}
+          "itch": itch_search, "horrd": horrd_search}
 FETCH = {"polyhaven": polyhaven_fetch, "ambientcg": ambientcg_fetch,
          "sketchfab": sketchfab_fetch, "polypizza": polypizza_fetch, "blendkit": blendkit_fetch,
-         "itch": itch_fetch}
+         "itch": itch_fetch, "horrd": horrd_fetch}
 
 
 def credits() -> dict[str, Any]:
